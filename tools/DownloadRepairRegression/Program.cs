@@ -40,9 +40,11 @@ internal static class Program
             Candidates();
             CacheStatus();
             ProgressText();
+            DshProgressText();
             HttpFallback();
             WrappedArchiveFallback();
             SegmentedDownload();
+            ValidatedSegmentedDownload();
             CrossVolume();
             Console.WriteLine($"PASS {_checks} installation download repair checks");
             return 0;
@@ -132,6 +134,17 @@ internal static class Program
         Check((double)percent.Invoke(null, new object[] { cache, 5d, 70d })! == -1, "cache percentage not confused with local transfer");
         cache.IsCachePreparing = false;
         Check((double)percent.Invoke(null, new object[] { cache, 5d, 70d })! == 37.5, "local transfer percentage reflects local bytes");
+    }
+
+    private static void DshProgressText()
+    {
+        var describe = typeof(DshOfflineBundle).GetMethod("DescribeDownload", BindingFlags.Static | BindingFlags.NonPublic)!;
+        string Text(DownloadProgress state) => (string)describe.Invoke(null, new object[] { state })!;
+        Check(Text(new DownloadProgress()).StartsWith("已下载（0.0 MB）"), "DSH transfer starts at actual zero downloaded MB");
+        Check(Text(new DownloadProgress { ReceivedBytes = 2621440, BytesPerSecond = 1048576 }).StartsWith("已下载（2.5 MB）"),
+            "DSH downloaded progress uses actual local bytes and fixed MB units");
+        Check(Text(new DownloadProgress { ReceivedBytes = 1048576, IsCachePreparing = true }).StartsWith("服务器准备安装包（1.0 MB）"),
+            "server cache bytes never appear as locally downloaded bytes");
     }
 
     private static void Move(string source, string target, CancellationToken token = default)
@@ -281,6 +294,43 @@ internal static class Program
             .Where(path => path.StartsWith(canceledTarget + ".", StringComparison.OrdinalIgnoreCase)).ToArray();
         if (canceledResidue.Length != 0) Console.WriteLine("canceled segmented residue: " + string.Join(", ", canceledResidue));
         Check(canceledResidue.Length == 0, "canceled segmented download removes all partial files");
+    }
+
+    private static void ValidatedSegmentedDownload()
+    {
+        using var server = new FixtureServer();
+        byte[] expected = Enumerable.Range(0, 8 * 1024 * 1024).Select(index => (byte)(index * 17)).ToArray();
+        server.Bodies["/range"] = expected;
+        string expectedHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(expected));
+        string target = Path.Combine(Root, "verified-segmented.bin");
+        int validations = 0;
+        string selected = DownloadEngine.Download(new[] { server.Base + "range" }, target, null, () => false,
+            allowSegmented: true, validateCompleted: path =>
+            {
+                validations++;
+                Check(DownloadEngine.ComputeSha256(path).Equals(expectedHash, StringComparison.OrdinalIgnoreCase),
+                    "segmented download is verified only after ordered full-file assembly");
+            });
+        Check(selected.EndsWith("range") && validations == 1, "validated segmented path invokes final verification exactly once");
+        Check(server.Ranges.Count >= 9, "mandatory archive validation preserves concurrent Range download");
+        Check(!Directory.EnumerateFiles(Root).Any(path => path.StartsWith(target + ".", StringComparison.OrdinalIgnoreCase)),
+            "validated segmented download leaves no merge or part files");
+        byte[] rejected = expected.ToArray();
+        rejected[^1] ^= 1;
+        server.Bodies["/range"] = rejected;
+        server.Bodies["/verified-fallback"] = expected;
+        int failedChecks = 0;
+        string fallback = DownloadEngine.Download(new[] { server.Base + "range", server.Base + "verified-fallback" }, target, null, () => false,
+            allowSegmented: true, validateCompleted: path =>
+            {
+                if (!DownloadEngine.ComputeSha256(path).Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    failedChecks++;
+                    throw new InvalidDataException("fixture segmented archive checksum mismatch");
+                }
+            });
+        Check(failedChecks == 1 && fallback.EndsWith("verified-fallback"), "invalid segmented archive must pass full-file checksum before acceptance");
+        Check(File.ReadAllBytes(target).SequenceEqual(expected), "rejected segmented bytes never contaminate the fallback file");
     }
 
     private static void HttpFallback()

@@ -32,7 +32,7 @@ namespace DshInstaller.Shared.Install
             string node = Path.Combine(nodeDirectory, "node.exe");
             if (!File.Exists(node)) throw new FileNotFoundException("未找到 Node.js，无法验证完整包。", node);
             string baseUrl = BackendDownloadSource.BaseUrl + "/api/dsh/bundles/" + Uri.EscapeDataString(exactVersion);
-            context.Report("检查 DSH 安装包", 0);
+            context.Report("初始化更新引擎…", 0);
             context.Log("DSH " + exactVersion + "；安装目录：" + root + "；完整包地址：" + baseUrl);
             string json;
             using (var handler = new HttpClientHandler { AllowAutoRedirect = false })
@@ -42,51 +42,61 @@ namespace DshInstaller.Shared.Install
                 using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
                 json = await ReadManifestAsync(client, baseUrl + "/manifest", token).ConfigureAwait(false);
             }
-            string archive = null;
-            string buildDirectory = null;
+            string preparedStage = null;
             string downloadDirectory = null;
             bool existed = Directory.Exists(root);
             try
             {
                 if (json == null)
                 {
-                    context.Log("服务器尚未提供 DSH " + exactVersion + " 完整包（HTTP 404/410）；在隔离目录构建同一精确版本，验证成功后再部署。");
+                    context.Log("服务器尚未提供 DSH " + exactVersion + " 完整包（HTTP 404/410）；在隔离目录准备同一精确版本，验证成功后直接部署。");
                     var environment = CreateBuildEnvironment(context.Options.SourcePreference);
                     string registry = MirrorSource.NpmRegistry(context.Options.SourcePreference);
-                    archive = await Task.Run(() => DshNpmBundleBuilder.Build(exactVersion, root, node, registry, environment,
-                        (detail, percent) => context.Report(detail, percent < 0 ? -1 : percent * .60), token, context.Log), token).ConfigureAwait(false);
-                    buildDirectory = Path.GetDirectoryName(archive);
-                    json = File.ReadAllText(archive + ".manifest.json");
+                    preparedStage = await Task.Run(() => DshNpmBundleBuilder.Prepare(exactVersion, root, node, registry, environment,
+                        (detail, percent) => context.Report(detail, DshBundleDeployment.PreparationProgress(percent, prepared: true)), token, context.Log), token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    await Task.Run(() => DshBundleDeployment.DeployPrepared(preparedStage, exactVersion, root, node,
+                        (detail, percent) => { if (percent < 100) context.Report(detail,
+                            DshBundleDeployment.DeploymentProgress(percent, prepared: true)); }, token, context.Log), token).ConfigureAwait(false);
                 }
-                var manifest = DshBundleManifest.Parse(json, exactVersion);
-                if (archive == null)
+                else
                 {
+                    var manifest = DshBundleManifest.Parse(json, exactVersion);
                     downloadDirectory = DshBundleDeployment.CreateWorkDirectory(root, "download", exactVersion, context.Log);
-                    archive = Path.Combine(downloadDirectory, manifest.FileName);
+                    string archive = Path.Combine(downloadDirectory, manifest.FileName);
                     await Task.Run(() => DownloadEngine.Download(new List<string> { baseUrl + "/archive" }, archive,
                     p =>
                     {
                         if (p.ReceivedBytes > manifest.SizeBytes) throw new InvalidDataException("DSH 完整包超过清单声明大小。");
                         double fraction = Math.Min(1, (double)p.ReceivedBytes / manifest.SizeBytes);
-                        context.Report("下载 DSH · " + DownloadProgress.FormatBytes(p.ReceivedBytes) + "/"
-                            + DownloadProgress.FormatBytes(manifest.SizeBytes) + " · " + p.SpeedText, fraction * 60);
+                        context.Report(DescribeDownload(p), p.IsCachePreparing ? -1 : DshBundleDeployment.PreparationProgress(fraction * 100));
                     }, () => token.IsCancellationRequested,
-                    onNotice: message => context.Log(message), allowSegmented: false, validateCompleted: path => VerifyArchive(path, manifest)), token).ConfigureAwait(false);
+                    onNotice: message => context.Log(message), allowSegmented: true, validateCompleted: path => VerifyArchive(path, manifest)), token).ConfigureAwait(false);
+                    token.ThrowIfCancellationRequested();
+                    await Task.Run(() => DshBundleDeployment.Deploy(archive, json, exactVersion, root, node,
+                        (detail, percent) => { if (percent < 100) context.Report(detail,
+                            DshBundleDeployment.DeploymentProgress(percent)); }, token, context.Log,
+                        downloadWork: downloadDirectory), token).ConfigureAwait(false);
                 }
-                token.ThrowIfCancellationRequested();
-                await Task.Run(() => DshBundleDeployment.Deploy(archive, json, exactVersion, root, node,
-                    (detail, percent) => context.Report(percent >= 100 ? "安装包已部署" : detail,
-                        percent >= 100 ? 99.99 : 60 + percent * .40), token, context.Log), token).ConfigureAwait(false);
                 if (!existed) context.NoteCreatedDirectory(root);
             }
             finally
             {
-                if (buildDirectory != null) DshBundleDeployment.CleanupWorkDirectory(buildDirectory, context.Log,
-                    (done, total) => context.Report("清理（" + done + "/" + total + "）", 99.99));
-                if (downloadDirectory != null) DshBundleDeployment.CleanupWorkDirectory(downloadDirectory, context.Log,
-                    (done, total) => context.Report("清理（" + done + "/" + total + "）", 99.99));
+                // Deployment owns the normal cleanup and emits one accumulated cleanup stage.
+                // Only interrupted handoff/download paths can leave owned work behind here.
+                string preparedWork = preparedStage == null ? null : Path.GetDirectoryName(preparedStage);
+                if (preparedWork != null && Directory.Exists(preparedWork))
+                    await Task.Run(() => DshBundleDeployment.CleanupWorkDirectory(preparedWork, context.Log)).ConfigureAwait(false);
+                if (downloadDirectory != null && Directory.Exists(downloadDirectory))
+                    await Task.Run(() => DshBundleDeployment.CleanupWorkDirectory(downloadDirectory, context.Log)).ConfigureAwait(false);
             }
-            context.Report("安装完成", 100);
+            context.Report("DSH 安装完成", 100);
+        }
+
+        internal static string DescribeDownload(DownloadProgress progress)
+        {
+            string megabytes = (progress.ReceivedBytes / 1048576.0).ToString("F1", System.Globalization.CultureInfo.InvariantCulture);
+            return (progress.IsCachePreparing ? "服务器准备安装包（" : "已下载（") + megabytes + " MB） · " + progress.SpeedText;
         }
 
         // Only an absent server artifact permits local construction. Auth/network/server and

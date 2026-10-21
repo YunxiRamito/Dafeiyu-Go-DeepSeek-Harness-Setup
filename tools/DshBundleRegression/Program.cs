@@ -25,6 +25,8 @@ internal static class Program
             WorkDirectories();
             StaleWorkDirectories();
             CountedProgress();
+            PreparedDeployment();
+            MergedCleanup();
             Manifest();
             ArchiveSafety();
             Commit();
@@ -192,7 +194,7 @@ internal static class Program
         Check(runtimeFailed, "deployment runtime startup failure is propagated");
         Check(!Directory.Exists(cache) || !Directory.EnumerateDirectories(cache).Any(), "failed deployment removes its extraction directory");
         Check(details.Count > 0 && details.All(detail => detail.Length <= 80 && !detail.Contains(install)), "deployment progress stays concise and paths remain in logs");
-        Check(details.Any(detail=>detail.StartsWith("解压文件（0/")) && details.Any(detail=>detail.StartsWith("清理（0/")), "deployment preserves real extraction and cleanup file counts in short status text");
+        Check(details.Any(detail=>detail.StartsWith("正在解压 DSH…（已解压 0/")) && details.Any(detail=>detail.StartsWith("正在清理安装文件…（已清理 0/")), "deployment preserves real extraction and cleanup file counts in short status text");
         Check(!File.Exists(Path.Combine(install, WellKnown.DshMarker)) && File.ReadAllText(keep) == "user-data", "failed offline validation never commits the package");
 
         using var cancel = new CancellationTokenSource();
@@ -251,11 +253,11 @@ internal static class Program
         string nested = Path.Combine(work, "package", "node_modules", "fixture");
         Directory.CreateDirectory(nested);
         for (int i = 0; i < 5; i++) File.WriteAllText(Path.Combine(nested, i + ".txt"), "fixture");
-        int expected = Directory.EnumerateFiles(work, "*", SearchOption.AllDirectories).Count();
+        int expected = Directory.EnumerateFileSystemEntries(work, "*", SearchOption.AllDirectories).Count() + 1;
         var cleanup = new List<(int Done, int Total)>();
         bool cleaned = DshBundleDeployment.CleanupWorkDirectory(work, progress:(done, total) => cleanup.Add((done, total)));
         Check(cleaned && !Directory.Exists(work), "counted cleanup removes owned nested payload and directories");
-        Check(cleanup.Count>=2 && cleanup[0]==(0, expected) && cleanup[^1]==(expected, expected), "cleanup reports actual starting and completed file counts");
+        Check(cleanup.Count>=2 && cleanup[0]==(0, expected) && cleanup[^1]==(expected, expected), "cleanup reports actual file and directory counts, completing only after the root is removed");
         Check(cleanup.All(item=>item.Total==expected && item.Done>=0 && item.Done<=expected)
             && cleanup.Zip(cleanup.Skip(1)).All(pair=>pair.First.Done<=pair.Second.Done), "cleanup file counts stay monotonic with a stable single-walk total");
 
@@ -273,18 +275,81 @@ internal static class Program
         Check(updates.SequenceEqual(new long[] { 0 }), "dependency size starts at actual written bytes");
         string payload = Path.Combine(stage, "payload.bin"); File.WriteAllBytes(payload, new byte[2*1024*1024]);
         for (int i = 0; i < 15; i++) Invoke("Pulse");
-        Check(updates.Count==1, "dependency polling does not refresh UI before one second");
-        Thread.Sleep(1050); Invoke("Pulse");
-        Check(updates.Count==2 && updates[^1]==2*1024*1024, "file notifications update actual dependency megabytes after one second");
-        File.AppendAllText(payload, "12345"); Thread.Sleep(1050); Invoke("Pulse");
+        Check(updates.Count==1, "dependency polling does not refresh UI before the 250 ms window");
+        Thread.Sleep(350); Invoke("Pulse");
+        Check(updates.Count==2 && updates[^1]==2*1024*1024, "file notifications update actual dependency megabytes within the next 250 ms progress window");
+        File.AppendAllText(payload, "12345"); Thread.Sleep(350); Invoke("Pulse");
         Check(updates[^1]==new FileInfo(payload).Length, "repeated writes count only actual file growth");
         string renamed = Path.Combine(stage, "renamed.bin"); File.Move(payload, renamed);
-        Thread.Sleep(1050); Invoke("Pulse");
+        Thread.Sleep(350); Invoke("Pulse");
         Check(updates[^1]==new FileInfo(renamed).Length, "dependency rename does not double-count bytes");
         File.WriteAllText(Path.Combine(stage, "last.txt"), "last");
         Invoke("Complete");
         Check(updates[^1]==Directory.EnumerateFiles(stage, "*", SearchOption.AllDirectories).Sum(path=>new FileInfo(path).Length), "one final reconciliation reports exact bytes without recurring full scans");
     }
+    private static void WriteFixtureStage(string stage)
+    {
+        foreach (var file in Files())
+        {
+            string path = Path.Combine(stage, file.Key);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, file.Value);
+        }
+    }
+    private static void PreparedDeployment()
+    {
+        string install = Path.Combine(Root, "prepared-deployment");
+        string work = DshBundleDeployment.CreateWorkDirectory(install, "prepare", Version);
+        string stage = Path.Combine(work, "package");
+        WriteFixtureStage(stage);
+        Check(DshBundleDeployment.TryGetPreparedVersion(stage, out string version) && version == Version,
+            "owned prepared stage validates without creating or extracting an archive");
+        string wrongTarget = Path.Combine(Root, "wrong-prepared-target");
+        Reject(() => DshBundleDeployment.DeployPrepared(stage, Version, wrongTarget, "unused-node", null!, CancellationToken.None),
+            "prepared stage cannot be deployed into a different installation");
+        Check(Directory.Exists(stage), "refused prepared-stage handoff preserves its source files");
+        Reject(() => DshBundleDeployment.DeployPrepared(stage, Version, install, "unused-node", null!, new CancellationToken(true)),
+            "prepared deployment honors cancellation before runtime validation");
+        Check(!Directory.Exists(work) && !File.Exists(Path.Combine(install, WellKnown.DshMarker)),
+            "canceled prepared deployment cleans its owned stage without committing files");
+        string foreign = Path.Combine(Root, "unowned-package");
+        WriteFixtureStage(foreign);
+        Check(!DshBundleDeployment.TryGetPreparedVersion(foreign, out _), "unowned directories never qualify as prepared payloads");
+        Reject(() => DshBundleDeployment.DeployPrepared(foreign, Version, install, "unused-node", null!, CancellationToken.None),
+            "prepared deployment rejects an unowned payload");
+        Check(File.Exists(Path.Combine(foreign, WellKnown.DshMarker)), "ownership rejection never cleans unrelated files");
+    }
+    private static void MergedCleanup()
+    {
+        string install = Path.Combine(Root, "merged-cleanup");
+        string work = DshBundleDeployment.CreateWorkDirectory(install, "download", Version);
+        string zip = Path.Combine(work, "fixture.zip");
+        File.Copy(Zip(Files()), zip);
+        var manifest = ActualManifest(zip);
+        string json = JsonSerializer.Serialize(new { version=Version, platform="win-x64", nodeMajor=22,
+            sha256=manifest.Sha256, sizeBytes=manifest.SizeBytes, fileName="fixture.zip" });
+        string node = Path.Combine(Root, "merged-cleanup-node.exe");
+        File.WriteAllText(node, "fixture invalid executable");
+        var samples = new List<(int Done, int Total)>();
+        bool runtimeFailed = false;
+        try
+        {
+            DshBundleDeployment.Deploy(zip, json, Version, install, node, (detail, _) =>
+            {
+                var match = System.Text.RegularExpressions.Regex.Match(detail, @"^正在清理安装文件…（已清理 ([0-9]+)/([0-9]+) 项）$");
+                if (match.Success) samples.Add((int.Parse(match.Groups[1].Value), int.Parse(match.Groups[2].Value)));
+            }, CancellationToken.None, downloadWork: work);
+        }
+        catch (System.ComponentModel.Win32Exception) { runtimeFailed = true; }
+        Check(runtimeFailed && !Directory.Exists(work), "deployment cleans downloaded archive and extracted stage together after runtime failure");
+        Check(samples.Count > 1 && samples[0].Done == 0 && samples[^1].Done == samples[^1].Total,
+            "combined cleanup starts at zero and ends at its actual total");
+        Check(samples.Select(sample => sample.Total).Distinct().Count() == 1
+            && samples.Zip(samples.Skip(1)).All(pair => pair.First.Done <= pair.Second.Done),
+            "combined cleanup uses one stable total and never resets when switching work directories");
+        Check(samples.Count(sample => sample.Done == 0) == 1, "one deployment displays one initial cleanup pass");
+    }
+
     private static Dictionary<string, string> Files() => new() {
         ["package.json"] = "{\"name\":\"fixture-root\",\"dependencies\":{\"@deepseek-ai/dsh\":\"" + Version + "\"}}",
         ["package-lock.json"] = "{\"packages\":{\"node_modules/@deepseek-ai/dsh\":{\"version\":\"" + Version + "\"}}}",
@@ -402,7 +467,7 @@ internal static class Program
         },CancellationToken.None,Console.WriteLine);
         Check(Directory.GetFiles(Path.Combine(target,"node_modules"), "*", SearchOption.AllDirectories).Length > 20000, "real complete dependency archive deployed");
         Check(percent.Count>10 && percent[^1]==100 && percent.Zip(percent.Skip(1)).All(pair=>pair.First<=pair.Second),"real deployment percentage stays monotonic through all phases");
-        Check(extraction.Count>2 && percent.Contains(80),"real extraction has intermediate byte and file progress through completion");
+        Check(extraction.Count>2 && percent.Contains(DshBundleDeployment.ExtractionEndPercent),"real extraction has intermediate byte and file progress through completion");
         Check(!Directory.EnumerateDirectories(Root,".dsh-bundle-stage-*").Any(),"successful real deployment cleans its owned staging directory");
         string cache = Path.Combine(target, "temp", "updatepackage");
         Check(!Directory.Exists(cache) || !Directory.EnumerateDirectories(cache).Any(), "successful real deployment leaves no package cache directory");

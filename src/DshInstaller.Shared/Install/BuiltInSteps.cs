@@ -448,12 +448,13 @@ namespace DshInstaller.Shared.Install
                 return;
             }
 
+            context.Report(SharedText.T("初始化更新引擎…", "Initializing the update engine…"), 0);
             string requestedVersion = string.IsNullOrWhiteSpace(o.DshVersion) ? WellKnown.DshPackageVersion : SanitizeVersionSpec(o.DshVersion);
             if (string.IsNullOrWhiteSpace(requestedVersion)) throw new InvalidOperationException("DSH 版本说明包含不支持的字符。");
             string exact = await Task.Run(() => DshVersionResolver.Resolve(requestedVersion,
                 p =>
                 {
-                    context.Report("检查 DSH 版本");
+                    context.Report("初始化更新引擎…");
                     context.Log("正在解析 DSH " + requestedVersion + " 版本；下载源：" + p.SourceLabel);
                 },
                 () => token.IsCancellationRequested), token).ConfigureAwait(false);
