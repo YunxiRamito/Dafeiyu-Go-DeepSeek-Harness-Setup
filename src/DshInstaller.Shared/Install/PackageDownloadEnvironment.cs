@@ -34,17 +34,26 @@ namespace DshInstaller.Shared.Install
 
         public static string OriginalPackageSpecifier(string source)
         {
-            string prefix = "git+" + BackendDownloadSource.BaseUrl + "/api/git/";
             if (source == null) return source;
-            int alias = source.IndexOf("@" + prefix, StringComparison.OrdinalIgnoreCase);
-            if (alias > 0) return source.Substring(0, alias + 1) + OriginalPackageSpecifier(source.Substring(alias + 1));
-            if (!source.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return source;
-            string path = source.Substring(prefix.Length);
-            int hash = path.IndexOf('#');
-            string reference = hash < 0 ? String.Empty : path.Substring(hash);
-            path = hash < 0 ? path : path.Substring(0, hash);
-            if (path.EndsWith(".git", StringComparison.OrdinalIgnoreCase)) path = path.Substring(0, path.Length - 4);
-            return "github:" + path + reference;
+            string[] prefixes =
+            {
+                "git+" + BackendDownloadSource.BaseUrl + "/api/git/",
+                "git+https://202.189.21.218:8787/api/git/",
+                "git+https://api.ramirinko.top:8787/api/git/"
+            };
+            foreach (string prefix in prefixes)
+            {
+                int alias = source.IndexOf("@" + prefix, StringComparison.OrdinalIgnoreCase);
+                if (alias > 0) return source.Substring(0, alias + 1) + OriginalPackageSpecifier(source.Substring(alias + 1));
+                if (!source.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+                string path = source.Substring(prefix.Length);
+                int hash = path.IndexOf('#');
+                string reference = hash < 0 ? String.Empty : path.Substring(hash);
+                path = hash < 0 ? path : path.Substring(0, hash);
+                if (path.EndsWith(".git", StringComparison.OrdinalIgnoreCase)) path = path.Substring(0, path.Length - 4);
+                return "github:" + path + reference;
+            }
+            return source;
         }
 
         public static Dictionary<string, string> Create(string sourcePreference)
@@ -81,24 +90,37 @@ namespace DshInstaller.Shared.Install
             process.Environment["npm_config_registry"] = endpoint + "/api/npm/";
             process.Environment["npm_config_proxy"] = "";
             process.Environment["npm_config_https_proxy"] = "";
-            process.Environment["npm_config_noproxy"] = "202.189.21.218,api.ramirinko.top";
-            process.Environment["NO_PROXY"] = "202.189.21.218,api.ramirinko.top";
-            process.Environment["npm_config_cafile"] = certificateFile;
+            process.Environment["npm_config_noproxy"] = "dafeiyugo.ramirinko.top";
+            process.Environment["NO_PROXY"] = "dafeiyugo.ramirinko.top";
             process.Environment["npm_config_strict_ssl"] = "true";
             process.Environment["npm_config_always_auth"] = "false";
-            process.Environment["NODE_EXTRA_CA_CERTS"] = certificateFile;
+            if (!String.IsNullOrWhiteSpace(certificateFile))
+            {
+                process.Environment["npm_config_cafile"] = certificateFile;
+                process.Environment["NODE_EXTRA_CA_CERTS"] = certificateFile;
+            }
+            else
+            {
+                process.Environment.Remove("npm_config_cafile");
+                process.Environment.Remove("NODE_EXTRA_CA_CERTS");
+            }
             process.Environment.Remove("NODE_TLS_REJECT_UNAUTHORIZED");
             process.Environment.Remove("GIT_SSL_NO_VERIFY");
             process.Environment["GIT_TERMINAL_PROMPT"] = "0";
-            string[] keys = {
-                "http." + endpoint + "/.sslCAInfo", "http." + endpoint + "/.sslVerify",
+            var keys = new List<string> {
+                "http." + endpoint + "/.sslVerify",
                 "url." + endpoint + "/api/git/.insteadOf", "http." + endpoint + "/.extraHeader",
-                "credential." + endpoint + "/.helper", "core.askPass"
-                , "http." + endpoint + "/.proxy"
+                "credential." + endpoint + "/.helper", "core.askPass",
+                "http." + endpoint + "/.proxy"
             };
-            string[] values = { certificateFile, "true", "https://github.com/", "", "", "", "" };
-            process.Environment["GIT_CONFIG_COUNT"] = keys.Length.ToString(CultureInfo.InvariantCulture);
-            for (int index = 0; index < keys.Length; index++)
+            var values = new List<string> { "true", "https://github.com/", "", "", "", "" };
+            if (!String.IsNullOrWhiteSpace(certificateFile))
+            {
+                keys.Insert(0, "http." + endpoint + "/.sslCAInfo");
+                values.Insert(0, certificateFile);
+            }
+            process.Environment["GIT_CONFIG_COUNT"] = keys.Count.ToString(CultureInfo.InvariantCulture);
+            for (int index = 0; index < keys.Count; index++)
             {
                 process.Environment["GIT_CONFIG_KEY_" + index] = keys[index];
                 process.Environment["GIT_CONFIG_VALUE_" + index] = values[index];
@@ -111,7 +133,8 @@ namespace DshInstaller.Shared.Install
                 || !String.Equals(registry.TrimEnd('/'), BackendDownloadSource.BaseUrl + "/api/npm", StringComparison.OrdinalIgnoreCase))
                 return;
             // The caller's dictionary cannot delete secrets inherited by ProcessStartInfo itself.
-            ApplyBackend(process, BackendDownloadSource.BaseUrl, environment["npm_config_cafile"]);
+            environment.TryGetValue("npm_config_cafile", out string certificateFile);
+            ApplyBackend(process, BackendDownloadSource.BaseUrl, certificateFile);
         }
     }
 }
